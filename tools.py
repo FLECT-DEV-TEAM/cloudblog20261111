@@ -14,9 +14,7 @@ import csv
 import io
 import json
 import re
-import sqlite3
-from contextlib import closing, contextmanager
-from datetime import date, datetime, time, timedelta
+from contextlib import contextmanager
 from pathlib import Path
 from threading import Lock
 from typing import Annotated
@@ -27,11 +25,10 @@ from openpyxl import load_workbook
 from openpyxl.workbook.workbook import Workbook
 from openpyxl.utils.cell import get_column_letter, range_boundaries
 from openpyxl.worksheet.formula import ArrayFormula
-from pydantic import BaseModel, Field
+from pydantic import Field
 
 CELL_READ_MAX_ROWS = 10
 CELL_READ_MAX_COLUMNS = 10
-XL_RANGE_MAX_CELLS = 20000
 
 _CellReadRange = Annotated[str, Field(description=(
     f"A cell or finite A1 rectangle without a sheet prefix, at most {CELL_READ_MAX_ROWS} rows "
@@ -42,7 +39,7 @@ _CellReadRange = Annotated[str, Field(description=(
 __all__ = [
     "get_value_area", "get_cell_values_csv", "get_cell_formulas", "get_named_regions",
     "get_sheet_names",
-    "run_excel_sql", "get_drawing_objects_overview",
+    "get_drawing_objects_overview",
     "get_drawing_object_description", "get_drawing_object_image_data",
     "close_cached_workbooks",
 ]
@@ -267,120 +264,6 @@ def get_cell_formulas(file_name: str, sheet_name: str, excel_range: _CellReadRan
                 formulas[cell.coordinate] = formula
     return json.dumps(formulas, ensure_ascii=False, indent=2)
 
-
-class ExcelSQLTable(BaseModel):
-    """A worksheet rectangle to load into a named SQLite table."""
-
-    workbook_path: str = Field(description="Path to the Excel workbook.")
-    sheet_name: str = Field(description="Exact worksheet name.")
-    excel_range: str = Field(description="Finite A1 rectangle; its first row contains column names.")
-
-
-def _sqlite_value(value):
-    if isinstance(value, (datetime, date, time)):
-        return value.isoformat(sep=" ") if isinstance(value, datetime) else value.isoformat()
-    if isinstance(value, timedelta):
-        return str(value)
-    if isinstance(value, bool):
-        return int(value)
-    return value
-
-
-def _sql_authorizer(action, arg1, arg2, database, source):
-    # Scripts may transform the in-memory database but must not access files or
-    # change connection settings. Extension loading is also unavailable.
-    if action in (sqlite3.SQLITE_ATTACH, sqlite3.SQLITE_DETACH, sqlite3.SQLITE_PRAGMA):
-        return sqlite3.SQLITE_DENY
-    if action == sqlite3.SQLITE_FUNCTION and (arg2 or "").lower() == "load_extension":
-        return sqlite3.SQLITE_DENY
-    return sqlite3.SQLITE_OK
-
-
-def _quote_identifier(name: str) -> str:
-    return '"' + name.replace('"', '""') + '"'
-
-
-def run_excel_sql(
-    tables: dict[str, ExcelSQLTable] | None = None, sql_script: str = "", result_query: str = "",
-) -> dict:
-    """Check calculations by querying Excel ranges in an in-memory SQLite database.
-
-    Map each SQLite table name to an object with workbook_path, sheet_name and
-    excel_range, for example {"Sales": {"workbook_path": "/tmp/book.xlsx",
-    "sheet_name": "Data", "excel_range": "A1:C20"}}. Each range's first row
-    must contain nonempty, unique text column names. Blank data rows are dropped.
-    tables may be omitted. xl_range(path, sheet, range) returns JSON rows keyed
-    by column letter and _row (limited by XL_RANGE_MAX_CELLS; trailing blank rows omitted).
-    xl_cell(path, sheet, address) returns a single cached value. Assumptions may
-    be created with SQL statements in sql_script. Values use saved formula caches; formulas are not recalculated.
-    Dates and times become ISO strings, durations become strings, and booleans
-    become 0 or 1. Columns have no SQLite type affinity.
-
-    sql_script may contain SQL transformations of the in-memory tables (or be
-    empty). result_query must be one read-only, result-producing statement and
-    may return at most 100 rows. Returns {"columns": [...], "rows": [[...]]}.
-    Database attachment, pragmas, and extension loading are disallowed.
-    """
-    with closing(sqlite3.connect(":memory:")) as conn:
-        conn.set_authorizer(_sql_authorizer)
-        def xl_range(path, sheet_name, excel_range):
-            bounds = _bounds(excel_range)
-            if (bounds["max_row"] - bounds["min_row"] + 1) * (bounds["max_col"] - bounds["min_col"] + 1) > XL_RANGE_MAX_CELLS:
-                raise ValueError(f"xl_range is limited to {XL_RANGE_MAX_CELLS} cells")
-            result = []
-            with _worksheet(path, sheet_name, data_only=True) as sheet:
-                for row_num, row in enumerate(sheet.iter_rows(**bounds, values_only=True), bounds["min_row"]):
-                    result.append({"_row": row_num, **{get_column_letter(col): _sqlite_value(value) for col, value in enumerate(row, bounds["min_col"])}})
-            while result and all(value is None for key, value in result[-1].items() if key != "_row"):
-                result.pop()
-            return json.dumps(result, ensure_ascii=False)
-
-        def xl_cell(path, sheet_name, address):
-            bounds = _bounds(address)
-            if bounds["min_col"] != bounds["max_col"] or bounds["min_row"] != bounds["max_row"]:
-                raise ValueError("xl_cell requires a single cell")
-            with _worksheet(path, sheet_name, data_only=True) as sheet:
-                row = next(sheet.iter_rows(**bounds, values_only=True), None)
-                return _sqlite_value(row[0]) if row else None
-
-        conn.create_function("xl_range", 3, xl_range)
-        conn.create_function("xl_cell", 3, xl_cell)
-        for table_name, table in (tables or {}).items():
-            if not isinstance(table_name, str) or not table_name or '\x00' in table_name:
-                raise ValueError("Table names must be nonempty strings without NUL characters")
-            # Accept ordinary dictionaries for direct Python callers as well as MCP.
-            table = ExcelSQLTable.model_validate(table)
-            bounds = _bounds(table.excel_range)
-            with _worksheet(table.workbook_path, table.sheet_name, data_only=True) as sheet:
-                rows = sheet.iter_rows(**bounds, values_only=True)
-                headers = next(rows, None)
-                if not headers or not all(isinstance(h, str) and h.strip() and '\x00' not in h for h in headers):
-                    raise ValueError(f"Invalid column headers in table {table_name!r}")
-                if len({h.lower() for h in headers}) != len(headers):
-                    raise ValueError(f"Duplicate column headers in table {table_name!r}")
-                columns = ", ".join(_quote_identifier(h) for h in headers)
-                conn.execute(f"CREATE TABLE {_quote_identifier(table_name)} ({columns})")
-                placeholders = ", ".join("?" for _ in headers)
-                conn.executemany(
-                    f"INSERT INTO {_quote_identifier(table_name)} VALUES ({placeholders})",
-                    (tuple(_sqlite_value(value) for value in row) for row in rows if any(value is not None for value in row)),
-                )
-        conn.executescript(sql_script)
-        # Set query_only before authorizing the final statement. The authorizer
-        # itself prevents the supplied SQL from changing this setting.
-        conn.set_authorizer(None)
-        conn.execute("PRAGMA query_only = ON")
-        conn.set_authorizer(_sql_authorizer)
-        cursor = conn.execute(result_query)
-        if cursor.description is None:
-            raise ValueError("result_query must return rows")
-        rows = cursor.fetchmany(101)
-        if len(rows) > 100:
-            raise ValueError("Result exceeds 100 rows")
-        if any(isinstance(value, bytes) for row in rows for value in row):
-            raise ValueError("Result contains a BLOB; convert it to text in SQL")
-        return {"columns": [column[0] for column in cursor.description],
-                "rows": [list(row) for row in rows]}
 
 # Drawing parts are read directly from the ZIP, without extracting untrusted paths.
 _DRAW = 'http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing'

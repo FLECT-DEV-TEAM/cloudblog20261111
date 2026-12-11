@@ -13,7 +13,7 @@ from pathlib import Path
 
 from tools import (
     close_cached_workbooks, get_cell_formulas, get_cell_values_csv, get_named_regions,
-    get_sheet_names, get_value_area, run_excel_sql, get_drawing_objects_overview,
+    get_sheet_names, get_value_area, get_drawing_objects_overview,
     get_drawing_object_description, get_drawing_object_image_data,
 )
 
@@ -43,7 +43,7 @@ def main() -> None:
     )
     for function in (
         get_value_area, get_cell_values_csv, get_cell_formulas, get_named_regions,
-        get_sheet_names, run_excel_sql, get_drawing_objects_overview,
+        get_sheet_names, get_drawing_objects_overview,
         get_drawing_object_description,
     ):
         server.tool(
